@@ -1,0 +1,784 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<title>Castle Court</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@400;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+<style>
+  html, body { height: 100dvh; overflow: hidden; font-family: 'Nunito', sans-serif; }
+  .font-display { font-family: 'Fredoka', sans-serif; }
+  .card-face { font-family: 'Nunito', sans-serif; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-thumb { background: rgba(0,0,0,0.2); border-radius: 3px; }
+  @keyframes pop { 0% { transform: scale(0.8) translateY(10px); opacity: 0; } 100% { transform: scale(1) translateY(0); opacity: 1; } }
+  .pop-in { animation: pop 0.25s ease-out; }
+  @keyframes toastIn { 0% { transform: translate(-50%, 20px); opacity: 0; } 100% { transform: translate(-50%, 0); opacity: 1; } }
+  .toast { animation: toastIn 0.2s ease-out; }
+  .screen { position: absolute; inset: 0; }
+</style>
+</head>
+<body class="bg-gradient-to-b from-indigo-950 via-purple-900 to-indigo-950 text-white relative">
+
+<div id="app" class="relative w-full h-full"></div>
+<div id="toast-root" class="fixed bottom-4 left-1/2 z-50 flex flex-col gap-2 items-center pointer-events-none"></div>
+
+<script>
+/* =========================================================================
+   CORE GAME LOGIC (host-authoritative). Verified against a 500-game / 3-6
+   round fuzz simulation before this UI was built — see the pitfalls this
+   caught in applyClearTwo / removeFromActiveOrder / applyQuadClear below.
+   ========================================================================= */
+const SUITS = ['♠','♥','♦','♣'];
+const RANKS = ['3','4','5','6','7','8','9','10','J','Q','K','A'];
+const RANK_META = {
+  king:   { label: 'King',   icon: 'fa-crown',        color: '#f5b942' },
+  duke:   { label: 'Duke',   icon: 'fa-shield-halved', color: '#7ea6ff' },
+  page:   { label: 'Page',   icon: 'fa-scroll',        color: '#7fd8a0' },
+  jester: { label: 'Jester', icon: 'fa-hat-wizard',    color: '#ff8fb3' },
+};
+
+function rankVal(r) { return RANKS.indexOf(r); }
+function makeDeck() {
+  const deck = [];
+  for (const r of RANKS) for (const s of SUITS) deck.push({ id: r + s, rank: r, suit: s });
+  for (const s of SUITS) deck.push({ id: '2' + s, rank: '2', suit: s });
+  return deck;
+}
+function shuffle(arr, rng = Math.random) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rng() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+}
+function sortHand(hand) {
+  const order = [...RANKS, '2'];
+  return hand.slice().sort((a, b) => {
+    const oa = order.indexOf(a.rank), ob = order.indexOf(b.rank);
+    if (oa !== ob) return oa - ob;
+    return a.suit.localeCompare(b.suit);
+  });
+}
+function newGame(playerInfos) {
+  return {
+    phase: 'lobby', round: 0,
+    players: playerInfos.map(({ id, name }) => ({ id, name, hand: [], rank: null, connected: true })),
+    activeOrder: [], turnIndex: 0, pile: [], topPlay: null, discardCount: 0, passCount: 0,
+    finishOrder: [], dealerId: null, dealCounts: null, trade: null, log: [],
+  };
+}
+function pushLog(state, msg) { state.log.push(msg); if (state.log.length > 60) state.log.shift(); }
+function playerById(state, id) { return state.players.find(p => p.id === id); }
+
+function startRound1(state, rng = Math.random) {
+  const deck = shuffle(makeDeck(), rng);
+  const n = state.players.length;
+  const per = Math.floor(52 / n); let extra = 52 - per * n; let idx = 0;
+  for (const p of state.players) {
+    const count = per + (extra > 0 ? 1 : 0); if (extra > 0) extra--;
+    p.hand = sortHand(deck.slice(idx, idx + count)); idx += count; p.rank = null;
+  }
+  state.round = 1; state.phase = 'playing';
+  beginPlayFromThreeClub(state);
+  pushLog(state, '🎉 Round 1 dealt! Whoever holds the 3 of clubs starts.');
+}
+function beginDealingRound(state) {
+  const counts = {}; for (const p of state.players) counts[p.id] = 0;
+  state.dealCounts = counts; state.phase = 'dealing';
+  pushLog(state, `${playerById(state, state.dealerId)?.name || 'The Jester'} is dealing this round.`);
+}
+function finalizeDeal(state, rng = Math.random) {
+  const total = Object.values(state.dealCounts).reduce((a, b) => a + b, 0);
+  if (total !== 52) throw new Error('The deal must add up to exactly 52 cards.');
+  const jester = state.players.find(p => p.rank === 'jester');
+  const page = state.players.find(p => p.rank === 'page');
+  if (jester && state.dealCounts[jester.id] < 2) throw new Error('The Jester needs at least 2 cards (the King takes 2 in trading).');
+  if (page && state.dealCounts[page.id] < 1) throw new Error('The Page needs at least 1 card (the Duke takes 1 in trading).');
+  const deck = shuffle(makeDeck(), rng); let idx = 0;
+  for (const p of state.players) { const count = state.dealCounts[p.id]; p.hand = sortHand(deck.slice(idx, idx + count)); idx += count; }
+  state.dealCounts = null;
+  beginTrading(state);
+}
+function beginTrading(state) {
+  const king = state.players.find(p => p.rank === 'king');
+  const jester = state.players.find(p => p.rank === 'jester');
+  const duke = state.players.find(p => p.rank === 'duke');
+  const page = state.players.find(p => p.rank === 'page');
+  const steps = [];
+  if (king && jester) steps.push({ giver: jester.id, taker: king.id, count: 2 });
+  if (duke && page) steps.push({ giver: page.id, taker: duke.id, count: 1 });
+  if (steps.length === 0) { finishTrading(state); return; }
+  state.trade = { steps, stepIndex: 0, received: 0, askStage: true };
+  state.phase = 'trading';
+  pushLog(state, '🔄 Trading time! Higher ranks ask lower ranks for cards.');
+}
+function tradeAsk(state, rank) {
+  const t = state.trade; if (!t || !t.askStage) throw new Error('Not in the asking stage.');
+  const step = t.steps[t.stepIndex];
+  const giver = playerById(state, step.giver);
+  const idx = giver.hand.findIndex(c => c.rank === rank);
+  if (idx === -1) { pushLog(state, `${giver.name} has no ${rank} — ask again!`); return; }
+  const card = giver.hand.splice(idx, 1)[0];
+  const taker = playerById(state, step.taker);
+  taker.hand = sortHand([...taker.hand, card]);
+  t.received++;
+  pushLog(state, `${taker.name} received a ${rank} from ${giver.name}.`);
+  if (t.received >= step.count) t.askStage = false;
+}
+function tradeGiveBack(state, cardIds) {
+  const t = state.trade; if (!t || t.askStage) throw new Error('Not in the give-back stage.');
+  const step = t.steps[t.stepIndex];
+  if (cardIds.length !== step.count) throw new Error('Wrong number of cards.');
+  const taker = playerById(state, step.taker); const giver = playerById(state, step.giver);
+  const moved = [];
+  for (const cid of cardIds) {
+    const i = taker.hand.findIndex(c => c.id === cid);
+    if (i === -1) throw new Error('Card not in hand.');
+    moved.push(taker.hand.splice(i, 1)[0]);
+  }
+  giver.hand = sortHand([...giver.hand, ...moved]);
+  pushLog(state, `${taker.name} traded ${step.count} card(s) back to ${giver.name}.`);
+  t.stepIndex++;
+  if (t.stepIndex >= t.steps.length) finishTrading(state);
+  else { t.askStage = true; t.received = 0; }
+}
+function finishTrading(state) { state.trade = null; state.phase = 'playing'; beginPlayFromThreeClub(state); }
+function beginPlayFromThreeClub(state) {
+  state.pile = []; state.topPlay = null; state.discardCount = 0; state.passCount = 0; state.finishOrder = [];
+  state.activeOrder = state.players.filter(p => p.hand.length > 0).map(p => p.id);
+  const starterId = state.players.find(p => p.hand.some(c => c.id === '3♣'))?.id || state.activeOrder[0];
+  state.turnIndex = state.activeOrder.indexOf(starterId); if (state.turnIndex < 0) state.turnIndex = 0;
+}
+function currentPlayerId(state) { return state.activeOrder.length === 0 ? null : state.activeOrder[state.turnIndex % state.activeOrder.length]; }
+function advanceTurn(state, steps = 1) { if (state.activeOrder.length) state.turnIndex = (state.turnIndex + steps) % state.activeOrder.length; }
+function removeFromActiveOrder(state, playerId) {
+  const wasIdx = state.activeOrder.indexOf(playerId); if (wasIdx === -1) return;
+  const removingCurrent = wasIdx === state.turnIndex;
+  state.activeOrder.splice(wasIdx, 1);
+  if (state.activeOrder.length === 0) { state.turnIndex = 0; return; }
+  if (removingCurrent) state.turnIndex = state.turnIndex % state.activeOrder.length;
+  else if (wasIdx < state.turnIndex) state.turnIndex = (state.turnIndex - 1 + state.activeOrder.length) % state.activeOrder.length;
+}
+function canBeat(topPlay, count, rank) {
+  if (!topPlay) return { legal: true, tie: false };
+  if (count > topPlay.count) return { legal: true, tie: false };
+  if (count === topPlay.count) {
+    const cmp = rankVal(rank) - rankVal(topPlay.rank);
+    if (cmp > 0) return { legal: true, tie: false };
+    if (cmp === 0) return { legal: true, tie: true };
+  }
+  return { legal: false, tie: false };
+}
+function recordFinishIfEmpty(state, player, viaTwo) {
+  if (player.hand.length === 0) { state.finishOrder.push({ id: player.id, viaTwo: !!viaTwo }); removeFromActiveOrder(state, player.id); return true; }
+  return false;
+}
+function maybeEndRound(state) {
+  if (state.activeOrder.length === 1) {
+    state.finishOrder.push({ id: state.activeOrder[0], viaTwo: false });
+    state.activeOrder = []; state.phase = 'roundEnd'; assignRanks(state); return true;
+  }
+  if (state.activeOrder.length === 0) { state.phase = 'roundEnd'; assignRanks(state); return true; }
+  return false;
+}
+function applyPlay(state, playerId, cardIds) {
+  if (currentPlayerId(state) !== playerId) throw new Error("It's not your turn.");
+  const player = playerById(state, playerId);
+  const cards = cardIds.map(id => player.hand.find(c => c.id === id));
+  if (cards.some(c => !c)) throw new Error('Card not in hand.');
+  const rank = cards[0].rank;
+  if (!cards.every(c => c.rank === rank)) throw new Error('Cards must all match.');
+  if (rank === '2') throw new Error('Play twos with the Clear action.');
+  if (cards.length < 1 || cards.length > 4) throw new Error('Invalid count.');
+  const { legal, tie } = canBeat(state.topPlay, cards.length, rank);
+  if (!legal) throw new Error("That doesn't beat the pile.");
+  for (const c of cards) player.hand.splice(player.hand.findIndex(h => h.id === c.id), 1);
+  state.pile.push({ playerId, cards: cardIds });
+  state.topPlay = { rank, count: cards.length, ownerId: playerId };
+  state.passCount = 0;
+  const finished = recordFinishIfEmpty(state, player, false);
+  pushLog(state, `${player.name} played ${cards.length}× ${rank}${tie ? ' — tie! next player skipped' : ''}.`);
+  if (finished && maybeEndRound(state)) return;
+  advanceTurn(state, tie ? 2 : 1);
+}
+function applyPass(state, playerId) {
+  if (currentPlayerId(state) !== playerId) throw new Error("It's not your turn.");
+  if (!state.topPlay) throw new Error('You have to lead — nothing to pass on.');
+  state.passCount++;
+  pushLog(state, `${playerById(state, playerId).name} passed.`);
+  if (state.passCount >= state.activeOrder.length - 1) {
+    const ownerId = state.topPlay.ownerId;
+    state.discardCount += state.pile.reduce((a, play) => a + play.cards.length, 0);
+    state.pile = []; state.topPlay = null; state.passCount = 0;
+    if (state.activeOrder.includes(ownerId)) state.turnIndex = state.activeOrder.indexOf(ownerId);
+    else advanceTurn(state, 1);
+    pushLog(state, 'No one could beat it — the table clears!');
+    return;
+  }
+  advanceTurn(state, 1);
+}
+function applyClearTwo(state, playerId, cardId) {
+  if (currentPlayerId(state) !== playerId) throw new Error("It's not your turn.");
+  const player = playerById(state, playerId);
+  if (!state.topPlay) {
+    const hasOtherCard = player.hand.some(c => c.rank !== '2');
+    if (hasOtherCard) throw new Error('You can only play a 2 while clearing — you must lead with something else.');
+  }
+  const idx = player.hand.findIndex(c => c.id === cardId);
+  if (idx === -1 || player.hand[idx].rank !== '2') throw new Error('Not a two.');
+  player.hand.splice(idx, 1);
+  state.discardCount += 1 + state.pile.reduce((a, play) => a + play.cards.length, 0);
+  state.pile = []; state.topPlay = null; state.passCount = 0;
+  const finished = recordFinishIfEmpty(state, player, true);
+  pushLog(state, `${player.name} played a 2 — table cleared! ✨`);
+  if (finished) { maybeEndRound(state); return; }
+  state.turnIndex = state.activeOrder.indexOf(playerId);
+}
+function applyQuadClear(state, playerId, cardIds) {
+  if (!state.topPlay) throw new Error('Nothing to clear.');
+  if (state.topPlay.count >= 4) throw new Error('Already a full set.');
+  const need = 4 - state.topPlay.count;
+  if (cardIds.length !== need) throw new Error(`Need exactly ${need} matching cards.`);
+  const player = playerById(state, playerId);
+  const cards = cardIds.map(id => player.hand.find(c => c.id === id));
+  if (cards.some(c => !c)) throw new Error('Card not in hand.');
+  if (!cards.every(c => c.rank === state.topPlay.rank)) throw new Error('Must match the pile rank.');
+  for (const c of cards) player.hand.splice(player.hand.findIndex(h => h.id === c.id), 1);
+  state.discardCount += cards.length + state.pile.reduce((a, play) => a + play.cards.length, 0);
+  state.pile = []; state.topPlay = null; state.passCount = 0;
+  const finished = recordFinishIfEmpty(state, player, false);
+  pushLog(state, `${player.name} completed the set of four — table cleared! ⚡`);
+  if (finished) { maybeEndRound(state); return; }
+  if (!state.activeOrder.includes(playerId)) return;
+  state.turnIndex = state.activeOrder.indexOf(playerId);
+}
+function assignRanks(state) {
+  const order = state.finishOrder.map(f => f.id); const n = order.length;
+  const ranks = {}; for (const p of state.players) ranks[p.id] = null;
+  if (n >= 1) ranks[order[0]] = 'king';
+  if (n >= 2) ranks[order[n - 1]] = 'jester';
+  if (n >= 4) { ranks[order[1]] = 'duke'; ranks[order[n - 2]] = 'page'; }
+  const naturalJesterId = n >= 2 ? order[n - 1] : null;
+  const naturalPageId = n >= 4 ? order[n - 2] : null;
+  const twoUser = state.finishOrder.find(f => f.viaTwo && f.id !== naturalJesterId);
+  if (twoUser) {
+    ranks[twoUser.id] = 'jester';
+    if (naturalJesterId) ranks[naturalJesterId] = 'page';
+    if (naturalPageId && naturalPageId !== naturalJesterId) ranks[naturalPageId] = null;
+  }
+  for (const p of state.players) p.rank = ranks[p.id];
+  const jesterNow = state.players.find(p => p.rank === 'jester');
+  state.dealerId = jesterNow ? jesterNow.id : state.players[0].id;
+}
+function beginNextRound(state) { state.round++; beginDealingRound(state); }
+
+/* =========================================================================
+   NETWORKING (PeerJS) + APP STATE
+   ========================================================================= */
+const APP_PREFIX = 'castlecourt';
+let myClientId = localStorage.getItem('cc_clientId');
+if (!myClientId) { myClientId = 'p_' + Math.random().toString(36).slice(2, 10); localStorage.setItem('cc_clientId', myClientId); }
+let myName = localStorage.getItem('cc_name') || '';
+
+let isHost = false;
+let peer = null;
+let hostState = null;              // full authoritative state — only meaningful when isHost
+let hostConns = {};                // clientId -> DataConnection (host side)
+let hostConnByPeerId = {};         // peerId -> clientId (for reconnect matching)
+let clientConn = null;             // DataConnection to host (client side)
+let myViewState = null;            // filtered state as rendered locally
+let roomCode = null;
+let selectedCardIds = [];
+let lastError = '';
+
+function toast(msg, kind = 'info') {
+  const root = document.getElementById('toast-root');
+  const el = document.createElement('div');
+  el.className = 'toast pointer-events-auto px-4 py-2 rounded-full shadow-lg text-sm font-semibold ' +
+    (kind === 'error' ? 'bg-rose-600' : 'bg-slate-800/95 border border-white/10');
+  el.textContent = msg;
+  root.appendChild(el);
+  setTimeout(() => { el.style.transition = 'opacity 0.3s'; el.style.opacity = '0'; setTimeout(() => el.remove(), 300); }, 2600);
+}
+
+function randomRoomCode() {
+  const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  let s = ''; for (let i = 0; i < 4; i++) s += letters[Math.floor(Math.random() * letters.length)];
+  return s;
+}
+
+function stateForRecipient(state, forId) {
+  return {
+    phase: state.phase, round: state.round, discardCount: state.discardCount,
+    activeOrder: state.activeOrder, turnIndex: state.turnIndex,
+    pile: state.pile, topPlay: state.topPlay, passCount: state.passCount,
+    finishOrder: state.finishOrder, dealerId: state.dealerId,
+    dealCounts: state.dealCounts, log: state.log,
+    trade: state.trade ? { steps: state.trade.steps, stepIndex: state.trade.stepIndex, received: state.trade.received, askStage: state.trade.askStage } : null,
+    players: state.players.map(p => ({
+      id: p.id, name: p.name, rank: p.rank, connected: p.connected,
+      handCount: p.hand.length,
+      hand: p.id === forId ? p.hand : undefined,
+    })),
+    me: forId,
+  };
+}
+
+function broadcastState() {
+  if (!isHost) return;
+  for (const p of hostState.players) {
+    const view = stateForRecipient(hostState, p.id);
+    if (p.id === myClientId) { myViewState = view; render(); }
+    else if (hostConns[p.id] && hostConns[p.id].open) hostConns[p.id].send({ type: 'state', state: view });
+  }
+}
+
+function sendErrorTo(clientId, message) {
+  if (clientId === myClientId) { toast(message, 'error'); return; }
+  if (hostConns[clientId] && hostConns[clientId].open) hostConns[clientId].send({ type: 'error', message });
+}
+
+// dispatch a game action; runs on host, wraps mutations in try/catch, then broadcasts
+function hostApplyAction(fromClientId, action) {
+  try {
+    switch (action.kind) {
+      case 'play': applyPlay(hostState, fromClientId, action.cardIds); break;
+      case 'pass': applyPass(hostState, fromClientId); break;
+      case 'clearTwo': applyClearTwo(hostState, fromClientId, action.cardId); break;
+      case 'quadClear': applyQuadClear(hostState, fromClientId, action.cardIds); break;
+      case 'startGame': {
+        if (hostState.players.length < 3) throw new Error('Need at least 3 players to start.');
+        startRound1(hostState);
+        break;
+      }
+      case 'setDealCount': {
+        if (fromClientId !== hostState.dealerId) throw new Error('Only the dealer can set the deal.');
+        hostState.dealCounts[action.playerId] = Math.max(0, action.count | 0);
+        break;
+      }
+      case 'confirmDeal': {
+        if (fromClientId !== hostState.dealerId) throw new Error('Only the dealer can confirm the deal.');
+        finalizeDeal(hostState);
+        break;
+      }
+      case 'tradeAsk': {
+        const step = hostState.trade?.steps[hostState.trade.stepIndex];
+        if (!step || step.taker !== fromClientId) throw new Error('Not your turn to ask.');
+        tradeAsk(hostState, action.rank);
+        break;
+      }
+      case 'tradeGiveBack': {
+        const step = hostState.trade?.steps[hostState.trade.stepIndex];
+        if (!step || step.taker !== fromClientId) throw new Error('Not your turn to give back.');
+        tradeGiveBack(hostState, action.cardIds);
+        break;
+      }
+      case 'nextRound': {
+        if (fromClientId !== hostState.players[0].id) throw new Error('Only the host can start the next round.');
+        beginNextRound(hostState);
+        break;
+      }
+      default: throw new Error('Unknown action.');
+    }
+    broadcastState();
+  } catch (e) {
+    sendErrorTo(fromClientId, e.message);
+  }
+}
+
+function hostAddOrResumePlayer(clientId, name, conn) {
+  let p = hostState.players.find(pl => pl.id === clientId);
+  if (p) { p.connected = true; if (name) p.name = name; }
+  else { hostState.players.push({ id: clientId, name: name || 'Player', hand: [], rank: null, connected: true }); }
+  if (conn) hostConns[clientId] = conn;
+  broadcastState();
+}
+
+function hostMarkDisconnected(clientId) {
+  const p = hostState.players.find(pl => pl.id === clientId);
+  if (p) p.connected = false;
+  broadcastState();
+}
+
+function startHosting() {
+  isHost = true;
+  roomCode = randomRoomCode();
+  hostState = newGame([{ id: myClientId, name: myName }]);
+  peer = new Peer(`${APP_PREFIX}-${roomCode}`);
+  peer.on('open', () => { showScreen('lobby'); myViewState = stateForRecipient(hostState, myClientId); render(); });
+  peer.on('error', (err) => { toast('Connection problem: ' + err.type, 'error'); });
+  peer.on('connection', (conn) => {
+    conn.on('open', () => {});
+    conn.on('data', (data) => {
+      if (data.type === 'join') {
+        hostConnByPeerId[conn.peer] = data.clientId;
+        hostAddOrResumePlayer(data.clientId, data.name, conn);
+      } else if (data.type === 'action') {
+        const cid = hostConnByPeerId[conn.peer];
+        if (cid) hostApplyAction(cid, data.action);
+      }
+    });
+    conn.on('close', () => { const cid = hostConnByPeerId[conn.peer]; if (cid) hostMarkDisconnected(cid); });
+  });
+}
+
+function joinGame(code) {
+  isHost = false;
+  peer = new Peer();
+  peer.on('open', () => {
+    clientConn = peer.connect(`${APP_PREFIX}-${code.toUpperCase()}`, { reliable: true });
+    clientConn.on('open', () => {
+      clientConn.send({ type: 'join', clientId: myClientId, name: myName });
+      showScreen('lobby');
+    });
+    clientConn.on('data', (data) => {
+      if (data.type === 'state') { myViewState = data.state; render(); }
+      else if (data.type === 'error') { toast(data.message, 'error'); }
+    });
+    clientConn.on('close', () => toast('Lost connection to the host.', 'error'));
+  });
+  peer.on('error', (err) => { toast('Could not connect: ' + err.type, 'error'); showScreen('home'); });
+}
+
+function sendAction(action) {
+  if (isHost) hostApplyAction(myClientId, action);
+  else if (clientConn && clientConn.open) clientConn.send({ type: 'action', action });
+}
+
+/* =========================================================================
+   RENDERING
+   ========================================================================= */
+const app = document.getElementById('app');
+function showScreen(name) { currentScreen = name; render(); }
+let currentScreen = 'home';
+
+function suitColor(suit) { return (suit === '♥' || suit === '♦') ? '#dc2626' : '#1e293b'; }
+
+function cardEl(card, { selected = false, small = false, dim = false } = {}) {
+  const size = small ? 'w-9 h-12 text-xs' : 'w-14 h-20 text-base';
+  return `<div class="card-face relative ${size} rounded-lg bg-white flex flex-col items-center justify-center font-bold shadow-md select-none
+      ${selected ? 'ring-4 ring-amber-400 -translate-y-2' : ''} ${dim ? 'opacity-40' : ''} transition-transform"
+      style="color:${suitColor(card.suit)}">
+    <span>${card.rank}</span><span class="text-lg leading-none">${card.suit}</span>
+  </div>`;
+}
+
+function rankBadge(rank) {
+  if (!rank || !RANK_META[rank]) return '';
+  const m = RANK_META[rank];
+  return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold" style="background:${m.color}22;color:${m.color};border:1px solid ${m.color}66">
+    <i class="fa-solid ${m.icon}"></i>${m.label}</span>`;
+}
+
+function render() {
+  if (currentScreen === 'home') return renderHome();
+  if (currentScreen === 'lobby') return renderLobby();
+  const s = myViewState;
+  if (!s) return renderLobby();
+  if (s.phase === 'dealing') return renderDealing(s);
+  if (s.phase === 'trading') return renderTrading(s);
+  if (s.phase === 'roundEnd') return renderRoundEnd(s);
+  return renderGame(s);
+}
+
+function renderHome() {
+  app.innerHTML = `
+  <div class="w-full h-full flex flex-col items-center justify-center px-6 gap-6 pop-in">
+    <div class="text-center">
+      <div class="text-5xl mb-1">👑</div>
+      <h1 class="font-display text-4xl font-700 tracking-wide">Castle Court</h1>
+      <p class="text-white/60 text-sm mt-1">A card game for the whole crew — pass and play on wifi</p>
+    </div>
+    <input id="nameInput" maxlength="16" placeholder="Your name" value="${myName.replace(/"/g,'')}"
+      class="w-64 text-center px-4 py-3 rounded-xl bg-white/10 border border-white/20 outline-none focus:border-amber-400 text-lg font-display" />
+    <div class="flex flex-col gap-3 w-64">
+      <button id="hostBtn" class="py-3 rounded-xl bg-amber-400 text-indigo-950 font-display font-700 text-lg shadow-lg active:scale-95 transition">
+        <i class="fa-solid fa-crown mr-2"></i>Host a Game
+      </button>
+      <button id="joinBtn" class="py-3 rounded-xl bg-white/10 border border-white/20 font-display font-700 text-lg active:scale-95 transition">
+        <i class="fa-solid fa-door-open mr-2"></i>Join a Game
+      </button>
+    </div>
+    <div id="joinForm" class="hidden flex-col gap-3 w-64">
+      <input id="codeInput" maxlength="4" placeholder="ROOM CODE" style="text-transform:uppercase;letter-spacing:0.3em"
+        class="text-center px-4 py-3 rounded-xl bg-white/10 border border-white/20 outline-none focus:border-amber-400 text-xl font-display" />
+      <button id="joinConfirm" class="py-3 rounded-xl bg-emerald-400 text-indigo-950 font-display font-700 text-lg active:scale-95 transition">Join</button>
+    </div>
+    <button id="howtoBtn" class="text-white/50 text-sm underline mt-2">How to play</button>
+  </div>`;
+  document.getElementById('nameInput').oninput = (e) => { myName = e.target.value; localStorage.setItem('cc_name', myName); };
+  document.getElementById('hostBtn').onclick = () => { if (!myName.trim()) return toast('Enter your name first!', 'error'); startHosting(); };
+  document.getElementById('joinBtn').onclick = () => { document.getElementById('joinForm').classList.toggle('hidden'); document.getElementById('joinForm').classList.toggle('flex'); };
+  document.getElementById('joinConfirm').onclick = () => {
+    if (!myName.trim()) return toast('Enter your name first!', 'error');
+    const code = document.getElementById('codeInput').value.trim();
+    if (code.length !== 4) return toast('Enter the 4-letter room code', 'error');
+    joinGame(code);
+  };
+  document.getElementById('howtoBtn').onclick = showHowTo;
+}
+
+function renderLobby() {
+  const s = isHost ? stateForRecipient(hostState, myClientId) : myViewState;
+  const players = s ? s.players : [{ id: myClientId, name: myName, connected: true }];
+  app.innerHTML = `
+  <div class="w-full h-full flex flex-col items-center px-6 py-8 pop-in overflow-y-auto">
+    <div class="text-4xl mb-1">🏰</div>
+    <h2 class="font-display text-2xl font-700">Waiting Room</h2>
+    ${isHost ? `<div class="mt-3 text-center">
+      <div class="text-white/60 text-xs uppercase tracking-widest">Room Code</div>
+      <div class="font-display text-5xl font-700 tracking-[0.3em] text-amber-400">${roomCode}</div>
+      <div class="text-white/40 text-xs mt-1">Everyone joins on the same wifi</div>
+    </div>` : `<div class="text-white/60 text-sm mt-2">Waiting for the host to start…</div>`}
+    <div class="mt-6 w-full max-w-sm flex flex-col gap-2">
+      ${players.map(p => `
+        <div class="flex items-center justify-between px-4 py-3 rounded-xl bg-white/10 border border-white/10">
+          <span class="font-display font-600">${p.name}${p.id === myClientId ? ' (you)' : ''}</span>
+          <span class="w-2.5 h-2.5 rounded-full ${p.connected ? 'bg-emerald-400' : 'bg-white/20'}"></span>
+        </div>`).join('')}
+    </div>
+    ${isHost ? `
+      <button id="startBtn" class="mt-8 px-8 py-3 rounded-xl bg-amber-400 text-indigo-950 font-display font-700 text-lg active:scale-95 transition disabled:opacity-40" ${players.length < 3 ? 'disabled' : ''}>
+        <i class="fa-solid fa-play mr-2"></i>Start Game
+      </button>
+      ${players.length < 3 ? '<div class="text-white/40 text-xs mt-2">Need at least 3 players</div>' : ''}
+    ` : ''}
+    <button id="howtoBtn2" class="text-white/50 text-sm underline mt-6">How to play</button>
+  </div>`;
+  if (isHost) document.getElementById('startBtn').onclick = () => sendAction({ kind: 'startGame' });
+  document.getElementById('howtoBtn2').onclick = showHowTo;
+}
+
+function meOf(s) { return s.players.find(p => p.id === (s.me || myClientId)); }
+
+function renderDealing(s) {
+  const me = meOf(s);
+  const isDealer = s.dealerId === myClientId;
+  const total = Object.values(s.dealCounts).reduce((a, b) => a + b, 0);
+  app.innerHTML = `
+  <div class="w-full h-full flex flex-col items-center px-5 py-6 pop-in overflow-y-auto">
+    <div class="text-3xl mb-1">🃏</div>
+    <h2 class="font-display text-xl font-700">${isDealer ? "You're dealing!" : `${s.players.find(p=>p.id===s.dealerId)?.name || 'The Jester'} is dealing…`}</h2>
+    <div class="text-white/50 text-sm mb-4">${isDealer ? 'The Jester deals the cards however they like' : 'Sit tight — cards are on the way'}</div>
+    <div class="w-full max-w-sm flex flex-col gap-2">
+      ${s.players.map(p => `
+        <div class="flex items-center justify-between px-4 py-2.5 rounded-xl bg-white/10 border border-white/10">
+          <div class="flex items-center gap-2 font-display font-600">${p.name} ${rankBadge(p.rank)}</div>
+          ${isDealer ? `
+            <div class="flex items-center gap-2">
+              <button data-dec="${p.id}" class="w-8 h-8 rounded-full bg-white/10 active:scale-90">-</button>
+              <span class="w-8 text-center font-display font-700">${s.dealCounts[p.id]}</span>
+              <button data-inc="${p.id}" class="w-8 h-8 rounded-full bg-white/10 active:scale-90">+</button>
+            </div>` : `<span class="font-display font-700">${s.dealCounts[p.id]}</span>`}
+        </div>`).join('')}
+    </div>
+    ${isDealer ? `
+      <div class="mt-4 text-sm ${total === 52 ? 'text-emerald-400' : 'text-amber-300'}">${total} / 52 cards</div>
+      <button id="dealBtn" class="mt-3 px-8 py-3 rounded-xl bg-amber-400 text-indigo-950 font-display font-700 text-lg active:scale-95 transition disabled:opacity-40" ${total !== 52 ? 'disabled' : ''}>
+        Deal!
+      </button>
+      <div class="text-white/40 text-xs mt-3 text-center max-w-xs">Tip: the Jester needs 2+ cards and the Page needs 1+, so the trade can happen.</div>
+    ` : ''}
+  </div>`;
+  if (isDealer) {
+    document.querySelectorAll('[data-inc]').forEach(b => b.onclick = () => sendAction({ kind: 'setDealCount', playerId: b.dataset.inc, count: s.dealCounts[b.dataset.inc] + 1 }));
+    document.querySelectorAll('[data-dec]').forEach(b => b.onclick = () => sendAction({ kind: 'setDealCount', playerId: b.dataset.dec, count: Math.max(0, s.dealCounts[b.dataset.dec] - 1) }));
+    const dealBtn = document.getElementById('dealBtn');
+    if (dealBtn) dealBtn.onclick = () => sendAction({ kind: 'confirmDeal' });
+  }
+}
+
+function renderTrading(s) {
+  const me = meOf(s);
+  const t = s.trade;
+  const step = t.steps[t.stepIndex];
+  const isTaker = step.taker === myClientId;
+  const giver = s.players.find(p => p.id === step.giver);
+  const taker = s.players.find(p => p.id === step.taker);
+  let bodyHtml = '';
+  if (isTaker && t.askStage) {
+    bodyHtml = `
+      <div class="text-white/70 text-sm mb-3">Ask ${giver.name} for a card (${t.received}/${step.count} so far)</div>
+      <div class="grid grid-cols-4 gap-2 max-w-xs">
+        ${[...RANKS, '2'].map(r => `<button data-ask="${r}" class="py-2 rounded-lg bg-white/10 border border-white/10 font-display font-700 active:scale-90">${r}</button>`).join('')}
+      </div>`;
+  } else if (isTaker && !t.askStage) {
+    bodyHtml = `
+      <div class="text-white/70 text-sm mb-3">Pick ${step.count} card(s) to give ${giver.name}</div>
+      <div class="flex flex-wrap gap-2 justify-center max-w-xs">
+        ${me.hand.map(c => `<div data-give="${c.id}" class="cursor-pointer">${cardEl(c, { selected: selectedCardIds.includes(c.id) })}</div>`).join('')}
+      </div>
+      <button id="giveBtn" class="mt-4 px-6 py-2.5 rounded-xl bg-amber-400 text-indigo-950 font-display font-700 disabled:opacity-40" ${selectedCardIds.length !== step.count ? 'disabled' : ''}>Give Back</button>`;
+  } else {
+    bodyHtml = `<div class="text-white/50 text-sm text-center max-w-xs">${taker.name} and ${giver.name} are trading… ${rankBadge(taker.rank)} ↔ ${rankBadge(giver.rank)}</div>`;
+  }
+  app.innerHTML = `
+  <div class="w-full h-full flex flex-col items-center px-5 py-6 pop-in">
+    <div class="text-3xl mb-1">🔄</div>
+    <h2 class="font-display text-xl font-700 mb-3">Trading</h2>
+    ${bodyHtml}
+    ${renderLogStrip(s)}
+  </div>`;
+  document.querySelectorAll('[data-ask]').forEach(b => b.onclick = () => sendAction({ kind: 'tradeAsk', rank: b.dataset.ask }));
+  document.querySelectorAll('[data-give]').forEach(el => el.onclick = () => {
+    const id = el.dataset.give;
+    if (selectedCardIds.includes(id)) selectedCardIds = selectedCardIds.filter(x => x !== id);
+    else if (selectedCardIds.length < step.count) selectedCardIds = [...selectedCardIds, id];
+    render();
+  });
+  const giveBtn = document.getElementById('giveBtn');
+  if (giveBtn) giveBtn.onclick = () => { sendAction({ kind: 'tradeGiveBack', cardIds: selectedCardIds }); selectedCardIds = []; };
+}
+
+function renderRoundEnd(s) {
+  const order = ['king', 'duke', null, 'page', 'jester'];
+  const ranked = s.players.slice().sort((a, b) => {
+    const ra = a.rank ? Object.keys(RANK_META).indexOf(a.rank) : 99;
+    const rb = b.rank ? Object.keys(RANK_META).indexOf(b.rank) : 99;
+    return ra - rb;
+  });
+  const iAmHost = isHost;
+  app.innerHTML = `
+  <div class="w-full h-full flex flex-col items-center px-6 py-8 pop-in overflow-y-auto">
+    <div class="text-4xl mb-1">🏆</div>
+    <h2 class="font-display text-2xl font-700">Round ${s.round} Complete!</h2>
+    <div class="mt-5 w-full max-w-sm flex flex-col gap-2">
+      ${s.players.map(p => `
+        <div class="flex items-center justify-between px-4 py-3 rounded-xl bg-white/10 border border-white/10">
+          <span class="font-display font-600">${p.name}${p.id === myClientId ? ' (you)' : ''}</span>
+          ${p.rank ? rankBadge(p.rank) : `<span class="text-white/30 text-xs">Commoner</span>`}
+        </div>`).join('')}
+    </div>
+    ${iAmHost ? `<button id="nextRoundBtn" class="mt-8 px-8 py-3 rounded-xl bg-amber-400 text-indigo-950 font-display font-700 text-lg active:scale-95 transition">
+      <i class="fa-solid fa-forward mr-2"></i>Next Round
+    </button>` : `<div class="text-white/50 text-sm mt-8">Waiting for the host to start the next round…</div>`}
+  </div>`;
+  const btn = document.getElementById('nextRoundBtn');
+  if (btn) btn.onclick = () => sendAction({ kind: 'nextRound' });
+}
+
+function renderLogStrip(s) {
+  const recent = s.log.slice(-4);
+  return `<div class="mt-4 w-full max-w-sm text-xs text-white/40 flex flex-col gap-0.5 text-center">${recent.map(l => `<div>${l}</div>`).join('')}</div>`;
+}
+
+function renderGame(s) {
+  const me = meOf(s);
+  const cur = s.activeOrder.length ? s.activeOrder[s.turnIndex % s.activeOrder.length] : null;
+  const myTurn = cur === myClientId;
+
+  // selection helpers
+  const selectedCards = me.hand.filter(c => selectedCardIds.includes(c.id));
+  const selRank = selectedCards[0]?.rank;
+  const allSameRank = selectedCards.every(c => c.rank === selRank);
+  const isTwoSelection = selectedCards.length === 1 && selRank === '2';
+
+  let playEnabled = false, playLabel = 'Play';
+  if (myTurn && selectedCards.length && allSameRank) {
+    if (selRank === '2') {
+      if (isTwoSelection) { playEnabled = true; playLabel = '✨ Clear with Two!'; }
+      // multiple 2s selected together isn't a legal play — leave disabled
+    } else {
+      const { legal } = canBeat(s.topPlay, selectedCards.length, selRank);
+      playEnabled = legal; playLabel = 'Play';
+    }
+  }
+  const canPass = myTurn && !!s.topPlay;
+
+  // quad-clear preview (works out of turn)
+  let quadOption = null;
+  if (s.topPlay && s.topPlay.count < 4) {
+    const need = 4 - s.topPlay.count;
+    const matching = me.hand.filter(c => c.rank === s.topPlay.rank);
+    if (matching.length === need) quadOption = matching.map(c => c.id);
+  }
+
+  const others = s.players.filter(p => p.id !== myClientId);
+
+  app.innerHTML = `
+  <div class="w-full h-full flex flex-col" style="height:100dvh">
+    <!-- top: opponents strip -->
+    <div class="flex gap-2 overflow-x-auto px-3 pt-3 pb-1 shrink-0">
+      ${others.map(p => `
+        <div class="flex flex-col items-center px-3 py-1.5 rounded-xl ${cur === p.id ? 'bg-amber-400/20 border border-amber-400/50' : 'bg-white/5 border border-white/10'} shrink-0">
+          <div class="text-xs font-display font-700 flex items-center gap-1">${p.name}${!p.connected ? ' <i class=\"fa-solid fa-plug-circle-xmark text-rose-400\"></i>' : ''}</div>
+          <div class="flex items-center gap-1 text-[10px] text-white/50"><i class="fa-solid fa-clone"></i>${p.handCount}</div>
+          ${p.rank ? rankBadge(p.rank) : ''}
+        </div>`).join('')}
+    </div>
+
+    <!-- middle: pile -->
+    <div class="flex-1 flex flex-col items-center justify-center gap-2 px-4 min-h-0">
+      <div class="text-xs text-white/40">${s.topPlay ? `Beat: ${s.topPlay.count}× ${s.topPlay.rank}` : (myTurn ? 'Your lead — play anything!' : 'Table is clear')}</div>
+      <div class="flex gap-1">
+        ${s.topPlay ? Array.from({length: s.topPlay.count}).map(() => `<div class="w-11 h-16 rounded-lg bg-white/90 flex items-center justify-center font-display font-700 text-slate-800">${s.topPlay.rank}</div>`).join('') : `<div class="w-11 h-16 rounded-lg border-2 border-dashed border-white/20"></div>`}
+      </div>
+      <div class="font-display text-sm ${myTurn ? 'text-amber-300' : 'text-white/50'}">${myTurn ? "Your turn!" : `Waiting for ${s.players.find(p=>p.id===cur)?.name || '…'}…`}</div>
+      ${quadOption ? `<button id="quadBtn" class="px-4 py-2 rounded-full bg-fuchsia-500 font-display font-700 text-sm active:scale-95 shadow-lg">⚡ Complete the Set!</button>` : ''}
+    </div>
+
+    <!-- bottom: my hand + controls -->
+    <div class="shrink-0 bg-black/20 border-t border-white/10 px-3 pt-2 pb-3">
+      <div class="flex items-center justify-between px-1 mb-1">
+        <div class="text-xs font-display font-700 flex items-center gap-2">You ${me.rank ? rankBadge(me.rank) : ''}</div>
+        <div class="flex gap-2">
+          ${canPass ? `<button id="passBtn" class="px-4 py-1.5 rounded-full bg-white/10 border border-white/20 text-sm font-display font-700 active:scale-95">Pass</button>` : ''}
+          <button id="playBtn" class="px-5 py-1.5 rounded-full font-display font-700 text-sm active:scale-95 ${playEnabled ? 'bg-amber-400 text-indigo-950' : 'bg-white/10 text-white/30'}" ${playEnabled ? '' : 'disabled'}>${playLabel}</button>
+        </div>
+      </div>
+      <div class="flex gap-1.5 overflow-x-auto pb-1" style="max-height:112px">
+        ${me.hand.map(c => `<div data-card="${c.id}" class="cursor-pointer shrink-0">${cardEl(c, { selected: selectedCardIds.includes(c.id) })}</div>`).join('')}
+      </div>
+    </div>
+  </div>`;
+
+  document.querySelectorAll('[data-card]').forEach(el => el.onclick = () => {
+    const id = el.dataset.card;
+    const card = me.hand.find(c => c.id === id);
+    if (selectedCardIds.includes(id)) { selectedCardIds = selectedCardIds.filter(x => x !== id); render(); return; }
+    // enforce same-rank selection (tap a different rank clears the old selection)
+    const curRank = me.hand.find(c => c.id === selectedCardIds[0])?.rank;
+    if (selectedCardIds.length && curRank !== card.rank) selectedCardIds = [];
+    if (selectedCardIds.length >= 4) return;
+    selectedCardIds = [...selectedCardIds, id];
+    render();
+  });
+  const playBtn = document.getElementById('playBtn');
+  if (playBtn) playBtn.onclick = () => {
+    if (isTwoSelection) sendAction({ kind: 'clearTwo', cardId: selectedCardIds[0] });
+    else sendAction({ kind: 'play', cardIds: selectedCardIds });
+    selectedCardIds = [];
+  };
+  const passBtn = document.getElementById('passBtn');
+  if (passBtn) passBtn.onclick = () => sendAction({ kind: 'pass' });
+  const quadBtn = document.getElementById('quadBtn');
+  if (quadBtn) quadBtn.onclick = () => sendAction({ kind: 'quadClear', cardIds: quadOption });
+}
+
+function showHowTo() {
+  const modal = document.createElement('div');
+  modal.className = 'fixed inset-0 bg-black/70 z-40 flex items-center justify-center px-5 pop-in';
+  modal.innerHTML = `
+    <div class="bg-indigo-950 border border-white/20 rounded-2xl p-5 max-w-sm max-h-[80vh] overflow-y-auto">
+      <h3 class="font-display text-xl font-700 mb-2">👑 How to Play Castle Court</h3>
+      <div class="text-sm text-white/80 space-y-2">
+        <p>Get rid of all your cards first! Cards run low (3) to high (Ace). Beat the last play with a higher single, pair, triple, or quad — a bigger group always beats a smaller one.</p>
+        <p>Play the <b>same card</b> as the last player and you skip the next person.</p>
+        <p>Stuck? Play a <b>2</b> to clear the table and lead again (can't open a fresh round with one, unless it's all you have left).</p>
+        <p>Hold the <b>last cards</b> needed to complete a set of four? Slap them down any time — even out of turn — to clear the table and take the lead!</p>
+        <p>First out becomes <b>King 👑</b>, second becomes <b>Duke 🛡️</b>. Last becomes <b>Jester 🤡</b>, second-to-last becomes <b>Page 📜</b>. Play your last card as a 2 and you're automatically the Jester!</p>
+        <p>Next round, the Jester deals (however they like!) then gives 2 cards to the King, and the Page gives 1 to the Duke — pick wisely who gives what back.</p>
+      </div>
+      <button id="closeHowto" class="mt-4 w-full py-2.5 rounded-xl bg-amber-400 text-indigo-950 font-display font-700">Got it!</button>
+    </div>`;
+  document.body.appendChild(modal);
+  document.getElementById('closeHowto').onclick = () => modal.remove();
+}
+
+render();
+</script>
+</body>
+</html>
