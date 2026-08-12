@@ -279,6 +279,17 @@ function beginNextRound(state) { state.round++; beginDealingRound(state); }
    NETWORKING (PeerJS) + APP STATE
    ========================================================================= */
 const APP_PREFIX = 'castlecourt';
+// STUN alone fails on networks with symmetric NAT or client isolation (some
+// guest wifi, some mesh routers); this TURN relay is the fallback so peers can
+// still connect when a direct path isn't possible.
+const ICE_CONFIG = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' }
+  ]
+};
 let myClientId = localStorage.getItem('cc_clientId');
 if (!myClientId) { myClientId = 'p_' + Math.random().toString(36).slice(2, 10); localStorage.setItem('cc_clientId', myClientId); }
 let myName = localStorage.getItem('cc_name') || '';
@@ -293,6 +304,13 @@ let myViewState = null;            // filtered state as rendered locally
 let roomCode = null;
 let selectedCardIds = [];
 let lastError = '';
+
+// --- reconnect / resilience state (client) ---
+let netWatchdogTimer = null;  // one persistent loop: host heartbeat sweep, or client stale/reconnect check
+let reconnecting = false;     // guard: a (re)connection attempt is currently in flight
+let reconnectAttempts = 0;    // consecutive failures, drives the backoff delay
+let nextRetryAt = 0;          // Date.now() timestamp before which the watchdog won't retry
+let lastHostActivityAt = 0;   // last time ANY message (incl. pings) arrived from the host
 
 function toast(msg, kind = 'info') {
   const root = document.getElementById('toast-root');
@@ -407,12 +425,14 @@ function startHosting() {
   isHost = true;
   roomCode = randomRoomCode();
   hostState = newGame([{ id: myClientId, name: myName }]);
-  peer = new Peer(`${APP_PREFIX}-${roomCode}`);
-  peer.on('open', () => { showScreen('lobby'); myViewState = stateForRecipient(hostState, myClientId); render(); });
+  peer = new Peer(`${APP_PREFIX}-${roomCode}`, { config: ICE_CONFIG });
+  peer.on('open', () => { showScreen('lobby'); myViewState = stateForRecipient(hostState, myClientId); render(); startNetWatchdog(); });
   peer.on('error', (err) => { toast('Connection problem: ' + err.type, 'error'); });
   peer.on('connection', (conn) => {
-    conn.on('open', () => {});
+    conn._lastActivityAt = Date.now();
+    conn.on('open', () => { conn._lastActivityAt = Date.now(); });
     conn.on('data', (data) => {
+      conn._lastActivityAt = Date.now();
       if (data.type === 'join') {
         hostConnByPeerId[conn.peer] = data.clientId;
         hostAddOrResumePlayer(data.clientId, data.name, conn);
@@ -420,27 +440,117 @@ function startHosting() {
         const cid = hostConnByPeerId[conn.peer];
         if (cid) hostApplyAction(cid, data.action);
       }
+      // 'pong' needs no handling here — the activity timestamp above is all it's for
     });
     conn.on('close', () => { const cid = hostConnByPeerId[conn.peer]; if (cid) hostMarkDisconnected(cid); });
+    conn.on('error', () => { const cid = hostConnByPeerId[conn.peer]; if (cid) hostMarkDisconnected(cid); });
+  });
+}
+
+// Host heartbeat: ping every connected client every ~6s; if nothing has arrived from
+// them in 20s, the connection is "silently dead" (still technically open per PeerJS,
+// but not actually delivering anything) — close it so the close handler above marks
+// them disconnected and their seat can be reclaimed by a rejoin.
+function hostHeartbeatSweep() {
+  const now = Date.now();
+  Object.values(hostConns).forEach(conn => {
+    if (!conn || !conn.open) return;
+    if (!conn._lastPingAt || now - conn._lastPingAt > 6000) {
+      conn._lastPingAt = now;
+      try { conn.send({ type: 'ping' }); } catch (e) {}
+    }
+    if (conn._lastActivityAt && now - conn._lastActivityAt > 20000) {
+      try { conn.close(); } catch (e) {}
+    }
   });
 }
 
 function joinGame(code) {
   isHost = false;
-  peer = new Peer();
-  peer.on('open', () => {
-    clientConn = peer.connect(`${APP_PREFIX}-${code.toUpperCase()}`, { reliable: true });
-    clientConn.on('open', () => {
-      clientConn.send({ type: 'join', clientId: myClientId, name: myName });
-      showScreen('lobby');
+  roomCode = code.toUpperCase();
+  connectToHost();
+}
+
+// Builds (or rebuilds) the client's connection to the host. Safe to call repeatedly —
+// used both for the initial join and every automatic reconnect.
+function connectToHost() {
+  if (reconnecting) return;
+  reconnecting = true;
+  try {
+    if (peer && !peer.destroyed) { try { peer.destroy(); } catch (e) {} }
+    peer = new Peer({ config: ICE_CONFIG });
+    peer.on('open', () => {
+      clientConn = peer.connect(`${APP_PREFIX}-${roomCode}`, { reliable: true });
+      clientConn.on('open', () => {
+        reconnecting = false;
+        reconnectAttempts = 0;
+        lastHostActivityAt = Date.now();
+        clientConn.send({ type: 'join', clientId: myClientId, name: myName });
+        showScreen('lobby');
+        startNetWatchdog();
+      });
+      clientConn.on('data', (data) => {
+        lastHostActivityAt = Date.now();
+        if (data.type === 'ping') { try { clientConn.send({ type: 'pong' }); } catch (e) {} return; }
+        if (data.type === 'pong') return; // heartbeat answer; activity timestamp already updated
+        if (data.type === 'state') { myViewState = data.state; render(); }
+        else if (data.type === 'error') { toast(data.message, 'error'); }
+      });
+      clientConn.on('close', () => {
+        toast('Lost connection to the host — reconnecting…', 'error');
+        scheduleReconnect();
+      });
+      clientConn.on('error', () => scheduleReconnect());
     });
-    clientConn.on('data', (data) => {
-      if (data.type === 'state') { myViewState = data.state; render(); }
-      else if (data.type === 'error') { toast(data.message, 'error'); }
+    // Broker (signaling server) hiccup: resume the same peer rather than losing the room code.
+    peer.on('disconnected', () => {
+      try { if (!peer.destroyed) peer.reconnect(); } catch (e) { scheduleReconnect(); }
     });
-    clientConn.on('close', () => toast('Lost connection to the host.', 'error'));
-  });
-  peer.on('error', (err) => { toast('Could not connect: ' + err.type, 'error'); showScreen('home'); });
+    peer.on('error', (err) => {
+      reconnecting = false;
+      if (reconnectAttempts === 0) {
+        // First-ever attempt failing (e.g. bad room code) — surface it and bail out,
+        // rather than silently retrying forever against a room that never existed.
+        toast('Could not connect: ' + err.type, 'error');
+        showScreen('home');
+      } else {
+        scheduleReconnect();
+      }
+    });
+  } catch (e) {
+    reconnecting = false;
+    scheduleReconnect();
+  }
+}
+
+// Marks the connection as needing a retry, with increasing backoff (2s → 12s cap) so a
+// dead network isn't hammered. The persistent watchdog performs the actual retry.
+function scheduleReconnect() {
+  reconnecting = false;
+  if (isHost) return;
+  reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
+  nextRetryAt = Date.now() + Math.min(2000 * reconnectAttempts, 12000);
+}
+
+// One persistent loop drives everything network-health related. Client: background
+// auto-retry with backoff + silently-dead-connection detection. Host: heartbeat pings
+// and dead-client sweeps. Runs on a 4s cadence.
+function startNetWatchdog() {
+  if (netWatchdogTimer) return;
+  netWatchdogTimer = setInterval(() => {
+    if (isHost) {
+      hostHeartbeatSweep();
+    } else if (clientConn) {
+      if (clientConn.open && lastHostActivityAt && Date.now() - lastHostActivityAt > 20000) {
+        try { clientConn.close(); } catch (e) {}
+        scheduleReconnect();
+        nextRetryAt = 0; // no need to wait, we KNOW it's dead
+      }
+      if (!clientConn.open && !reconnecting && Date.now() >= nextRetryAt) {
+        connectToHost();
+      }
+    }
+  }, 4000);
 }
 
 function sendAction(action) {
